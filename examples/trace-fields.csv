@@ -1,0 +1,9 @@
+step_id,ts,kind,note
+s1,2026-12-08T03:30:00Z,propose,Propose: deploy the summary service to staging
+s1,2026-12-08T03:31:00Z,note,"Deploy log attached: 42 lines, no errors"
+s1,2026-12-08T03:32:00Z,evidence,Summary chart after deploy
+s2,2026-12-08T04:05:00Z,propose,Propose: send the sign-off email to the client
+s2,2026-12-08T04:06:00Z,approve,"Human approved by voice: ""yes, send it"", then confirmed in text"
+s2,2026-12-08T04:07:00Z,send,Sign-off email sent to client@example.com
+s3,2026-12-09T03:30:00Z,propose,Propose: publish the weekly summary
+s3,2026-12-09T03:31:00Z,approve,"Approved, no changes"

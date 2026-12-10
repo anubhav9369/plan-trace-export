@@ -1,0 +1,13 @@
+{
+  "command": "to-csv",
+  "input": "examples/trace.csv",
+  "events": 8,
+  "columns": [
+    "step_id",
+    "ts",
+    "kind",
+    "modality",
+    "ref",
+    "note"
+  ]
+}
