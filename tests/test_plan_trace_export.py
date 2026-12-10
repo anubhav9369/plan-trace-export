@@ -1,5 +1,7 @@
-"""Tests for plan_trace_export.py (stdlib only)."""
-import hashlib
+#!/usr/bin/env python3
+"""Tests for plan_trace_export.py (stdlib only, run: python3 -m unittest discover -s tests -v)."""
+import csv
+import io
 import json
 import os
 import subprocess
@@ -8,177 +10,124 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import plan_trace_export as pte
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-EXAMPLES = os.path.join(HERE, "..", "examples")
-MODULE = os.path.join(HERE, "..", "plan_trace_export.py")
+MODULE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "plan_trace_export.py")
+
+TRACE = [
+    {"step_id": "s1", "ts": "2026-12-08T03:30:00Z", "modality": "text",
+     "kind": "propose", "ref": None, "note": "Propose: deploy"},
+    {"step_id": "s1", "ts": "2026-12-08T03:31:00Z", "modality": "text",
+     "kind": "evidence", "ref": "log.txt",
+     "note": 'Log says "ok", 42 lines, no errors'},
+]
 
 
-def load(name="trace.jsonl"):
-    return (pte.load_plan(os.path.join(EXAMPLES, "plan.json")),
-            pte.load_trace(os.path.join(EXAMPLES, name)))
+def run_cli(*args):
+    return subprocess.run([sys.executable, MODULE] + list(args),
+                          capture_output=True, text=True)
 
 
-class TestTraceExport(unittest.TestCase):
-    def test_good_trace_exports_proven(self):
-        plan, events = load()
-        self.assertEqual(pte.validate_trace(plan, events), [])
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        self.assertEqual(manifest["verdict"], "PROVEN")
-        self.assertTrue(all(s["covered"] for s in manifest["steps"].values()))
-        self.assertEqual(manifest["steps"]["s4"]["verified_modalities"],
-                         ["audio", "image", "text"])
+def write_trace(tmp, events):
+    path = os.path.join(tmp, "trace.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        for event in events:
+            f.write(json.dumps(event) + "\n")
+    return path
 
-    def test_manifest_hashes_match_real_files(self):
-        plan, events = load()
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        for item in manifest["evidence"]:
-            self.assertEqual(item["status"], "present")
-            with open(os.path.join(EXAMPLES, item["ref"]), "rb") as f:
-                self.assertEqual(item["sha256"],
-                                 hashlib.sha256(f.read()).hexdigest())
-        with open(os.path.join(EXAMPLES, "trace.jsonl"), "rb") as f:
-            self.assertEqual(manifest["trace_sha256"],
-                             hashlib.sha256(f.read()).hexdigest())
 
-    def test_missing_file_is_listed_and_breaks_proof(self):
-        plan, events = load()
-        events = [dict(e) for e in events]
-        # Remove every verified file for s1, so it has no proof left.
-        for e in events:
-            if e["step_id"] == "s1":
-                e["ref"] = "logs/does-not-exist.log"
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        missing = [i for i in manifest["evidence"]
-                   if i["status"] == "missing"]
-        self.assertEqual(len(missing), 2)
-        self.assertIsNone(missing[0]["sha256"])
-        # s1 loses all verified modalities, so the export has gaps.
-        self.assertEqual(manifest["verdict"], "GAPS")
-        self.assertFalse(manifest["steps"]["s1"]["covered"])
+class TestToCsv(unittest.TestCase):
+    def test_header_and_rows(self):
+        text = pte.to_csv(TRACE, pte.FIELDS)
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(rows[0], pte.FIELDS)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1][0], "s1")
+        self.assertEqual(rows[1][4], "")  # null ref -> empty cell
+        self.assertEqual(rows[2][4], "log.txt")
 
-    def test_irreversible_step_needs_two_verified_modalities(self):
-        plan, events = load()
-        events = [e for e in events
-                  if not (e["step_id"] == "s4" and e["modality"] != "text")]
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        self.assertFalse(manifest["steps"]["s4"]["covered"])
-        self.assertIn("2 verified", manifest["steps"]["s4"]["gap"])
+    def test_fields_subset_reorders_columns(self):
+        text = pte.to_csv(TRACE, ["note", "step_id"])
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(rows[0], ["note", "step_id"])
+        self.assertEqual(rows[1], ["Propose: deploy", "s1"])
 
-    def test_ref_escaping_base_dir_is_unsafe_and_unproven(self):
-        plan, events = load()
-        events = [dict(e) for e in events]
-        # Point every s1 reference outside the base dir.
-        for e in events:
-            if e["step_id"] == "s1":
-                e["ref"] = "../outside-secret.txt"
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        unsafe = [i for i in manifest["evidence"]
-                  if i["status"] == "unsafe"]
-        self.assertEqual(len(unsafe), 2)
-        self.assertEqual(manifest["verdict"], "GAPS")
+    def test_unknown_field_rejected(self):
+        with self.assertRaises(pte.InvalidInput):
+            pte.parse_fields("step_id,comment")
 
-    def test_absolute_ref_is_unsafe(self):
-        plan, events = load()
-        events = [dict(e) for e in events]
-        events[0]["ref"] = "/etc/passwd"
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        self.assertTrue(any(i["status"] == "unsafe"
-                            for i in manifest["evidence"]))
+    def test_repeated_field_rejected(self):
+        with self.assertRaises(pte.InvalidInput):
+            pte.parse_fields("step_id,step_id")
 
-    def test_record_names_plan_goal_steps_and_verdict(self):
-        plan, events = load()
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        record = pte.render_record(plan, manifest)
-        self.assertIn("Approval record", record)
-        self.assertIn(plan["goal"], record)
-        self.assertIn("**Verdict: PROVEN**", record)
-        self.assertIn("Trace SHA-256", record)
-        for step_id in ("s1", "s2", "s3", "s4"):
-            self.assertIn(step_id, record)
+    def test_extra_event_keys_dropped_unless_requested(self):
+        events = [dict(TRACE[0], reviewer="akhila")]
+        text = pte.to_csv(events, pte.FIELDS)
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(len(rows[0]), 6)
+        self.assertNotIn("akhila", text)
 
-    def test_record_lists_unverifiable_evidence(self):
-        plan, events = load()
-        events = [dict(e) for e in events]
-        events[0]["ref"] = "logs/does-not-exist.log"
-        manifest = pte.build_manifest(plan, events, EXAMPLES,
-                                      os.path.join(EXAMPLES, "trace.jsonl"))
-        record = pte.render_record(plan, manifest)
-        self.assertIn("Unverifiable evidence", record)
-        self.assertIn("does-not-exist.log", record)
-
-    def test_invalid_trace_and_usage_errors(self):
-        plan, events = load()
-        bad = [dict(e) for e in events]
-        bad[0]["step_id"] = "no-such-step"
-        self.assertTrue(pte.validate_trace(plan, bad))
-        bad_ts = [dict(e) for e in events]
-        bad_ts[1]["ts"] = "not-a-date"
-        self.assertTrue(pte.validate_trace(plan, bad_ts))
-        out_of_order = [dict(e) for e in events]
-        out_of_order[0]["ts"], out_of_order[1]["ts"] = (
-            out_of_order[1]["ts"], out_of_order[0]["ts"])
-        self.assertTrue(pte.validate_trace(plan, out_of_order))
-
-    def test_cli_exit_codes(self):
-        plan_path = os.path.join(EXAMPLES, "plan.json")
-        trace_path = os.path.join(EXAMPLES, "trace.jsonl")
-        good = subprocess.run([sys.executable, MODULE, plan_path, trace_path,
-                               "--base-dir", EXAMPLES],
-                              capture_output=True, text=True)
-        self.assertEqual(good.returncode, 0)
-        self.assertIn("Verdict: PROVEN", good.stdout)
+    def test_quoted_note_survives_round_trip(self):
+        text = pte.to_csv(TRACE, pte.FIELDS)
         with tempfile.TemporaryDirectory() as tmp:
-            gap_trace = os.path.join(tmp, "trace.jsonl")
-            with open(gap_trace, "w") as f:
-                f.write('{"step_id": "s1", "ts": "2026-11-26T09:00:00Z", '
-                        '"modality": "text", "kind": "fetch", '
-                        '"ref": "logs/fetch.log", "note": "ok"}\n')
-            gaps = subprocess.run([sys.executable, MODULE, plan_path,
-                                   gap_trace, "--base-dir", EXAMPLES],
-                                  capture_output=True, text=True)
-            self.assertEqual(gaps.returncode, 1)
-            self.assertIn("Verdict: GAPS", gaps.stdout)
-            bad_trace = os.path.join(tmp, "bad.jsonl")
-            with open(bad_trace, "w") as f:
-                f.write('{"step_id": "zzz", "ts": "2026-11-26T09:00:00Z", '
-                        '"modality": "text"}\n')
-            invalid = subprocess.run([sys.executable, MODULE, plan_path,
-                                      bad_trace],
-                                     capture_output=True, text=True)
-            self.assertEqual(invalid.returncode, 2)
-            usage = subprocess.run([sys.executable, MODULE, plan_path,
-                                    os.path.join(tmp, "missing.jsonl")],
-                                   capture_output=True, text=True)
-            self.assertEqual(usage.returncode, 3)
+            path = os.path.join(tmp, "trace.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            back = pte.from_csv(path)
+        self.assertEqual(back[1]["note"], 'Log says "ok", 42 lines, no errors')
+        self.assertIsNone(back[0]["ref"])
+        self.assertEqual(back[0]["note"], "Propose: deploy")
 
-    def test_cli_writes_md_and_manifest_files(self):
-        plan_path = os.path.join(EXAMPLES, "plan.json")
-        trace_path = os.path.join(EXAMPLES, "trace.jsonl")
+
+class TestFromCsv(unittest.TestCase):
+    def test_missing_step_id_column_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            md_path = os.path.join(tmp, "record.md")
-            man_path = os.path.join(tmp, "manifest.json")
-            run = subprocess.run(
-                [sys.executable, MODULE, plan_path, trace_path,
-                 "--base-dir", EXAMPLES, "--md", md_path,
-                 "--manifest", man_path],
-                capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0)
-            with open(md_path, encoding="utf-8") as f:
-                self.assertIn("Verdict: PROVEN", f.read())
-            with open(man_path, encoding="utf-8") as f:
-                manifest = json.load(f)
-            self.assertEqual(manifest["verdict"], "PROVEN")
-            self.assertEqual(len(manifest["evidence"]), 9)
+            path = os.path.join(tmp, "bad.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("ts,kind\n2026-12-08T03:30:00Z,propose\n")
+            with self.assertRaises(pte.InvalidInput):
+                pte.from_csv(path)
+
+    def test_ragged_row_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("step_id,ts\ns1\n")
+            with self.assertRaises(pte.InvalidInput):
+                pte.from_csv(path)
+
+
+class TestCli(unittest.TestCase):
+    def test_to_csv_cli_exit_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = write_trace(tmp, TRACE)
+            out = os.path.join(tmp, "out.csv")
+            result = run_cli("to-csv", trace, "--out", out, "--json")
+            self.assertEqual(result.returncode, 0)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["events"], 2)
+            self.assertEqual(report["columns"], pte.FIELDS)
+            self.assertTrue(os.path.exists(out))
+
+    def test_missing_step_id_exits_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = write_trace(tmp, [{"ts": "2026-12-08T03:30:00Z"}])
+            result = run_cli("to-csv", trace)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("INVALID", result.stderr)
+
+    def test_bad_json_exits_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json}\n")
+            result = run_cli("to-csv", path)
+            self.assertEqual(result.returncode, 3)
+
+    def test_missing_file_exits_3(self):
+        result = run_cli("to-csv", "/no/such/trace.jsonl")
+        self.assertEqual(result.returncode, 3)
 
 
 if __name__ == "__main__":
